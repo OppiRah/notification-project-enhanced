@@ -136,21 +136,52 @@ DECISIONS.md (ADR-009, ADR-010).
 
 ### Known limitations (accepted for a personal LAN tool)
 
-- **Pairing code strength.** The 6-digit code is single-use and dies after 5 wrong attempts, which
-  stops guessing. An attacker who is actively in the middle *during* the 2-minute pairing window can
-  still recover the code offline (see DECISIONS.md, ADR-009). Pair on a network you trust.
-- **Secrets are not encrypted at rest.** The PC's TLS private key and paired-device secrets sit in
-  `%LOCALAPPDATA%\NotificationBridge` (protected by your Windows user account); the phone's copy is in
-  the app's private storage (`allowBackup` is off). Malware running as you could read them.
-- **No replay cache for `AUTHENTICATE`.** Nonces are not remembered. This is acceptable because the
-  proof only ever travels inside the pinned TLS channel, and it is bounded by the 5-minute window.
-- **Unauthenticated connections are not time-limited.** A device on your LAN can open a connection
-  and hold it idle (it can never deliver a notification). This is a nuisance-level denial of service
-  only; the "client connected" indicator also counts such connections.
-- **Clock skew.** If the phone's and PC's clocks differ by more than 5 minutes, authentication fails.
-  Leave both on automatic time.
+- **The pairing QR code is authorization material (protocol v2, ADR-012).** The phone learns the
+  PC's certificate fingerprint from the QR code, so a network attacker can no longer impersonate the
+  PC during pairing (the earlier 6-digit-code weakness is gone). But anyone who can *see or capture
+  the QR code* while it is valid (2 minutes, single use, 5 failed attempts) can pair their own
+  device and send fake notifications: someone looking over your shoulder, a screen share or
+  recording, or malware that can read your screen. Only show it to your own phone; a pairing you
+  didn't expect appears in the PC's device list and can be unpaired there.
+- **Credentials at rest (Phase 3, see "Credential storage" below)** are encrypted, but anything
+  running as your Windows user (on the PC) can still use the DPAPI and CNG keys, and on a rooted
+  phone the app's process can be inspected. The pre-Phase-3 plaintext originals are kept, unused,
+  until you approve deleting them.
+- **Replay.** Protocol v2 authenticates every connection against a fresh, single-use PC challenge,
+  so a captured `AUTHENTICATE` can't be replayed; there are no timestamps and clocks don't matter.
+- **Unauthenticated connections are bounded, not prevented.** At most 8 at a time, each cut off
+  after 10 seconds (30 while a pairing waits for confirmation). A device on your LAN can keep those
+  slots busy and delay a legitimate phone; it can never deliver a notification. The "client
+  connected" indicator also counts such connections.
 - **Distribution.** The Windows installer is unsigned (SmartScreen warns) and the APK is signed with
   a self-generated key, not distributed via the Play Store.
+
+---
+
+## Credential storage
+
+| Credential | Where | Protection | Exportable | If the protection key is lost |
+|---|---|---|---|---|
+| Paired phones' shared secrets (PC) | `trusted-devices.protected` | DPAPI, **CurrentUser** scope, purpose entropy, magic header; DPAPI authenticates the data | Only by code running as the same Windows user | Store faults closed (trusts no phone); phones must pair again |
+| PC TLS private key | Named CNG key in the user's Microsoft Software KSP (`server-cert.json` holds the public certificate and the key name) | Export policy None; Windows keeps the key file DPAPI-encrypted for the user | No | App refuses to start (it never silently creates a new identity, which would break every phone's pin) |
+| Phone's pairing credential (active and pending slots) | `trusted_pc_v2` shared preferences | AES-256-GCM, fresh 96-bit IV per record, slot name as associated data, key in the Android Keystore | No (Keystore keys never leave it) | Credential reported unavailable; re-pair (the old record is kept, never replaced silently) |
+
+- **Backups and transfers:** Android `allowBackup="false"`, `fullBackupContent` (API 29-30) and
+  `dataExtractionRules` (API 31+, cloud backup *and* device-to-device transfer) exclude every data
+  domain. Keystore keys are never backed up, so even a copied record can't be decrypted elsewhere.
+  A restored or transferred phone pairs again. DPAPI data is tied to the Windows user (a restored
+  profile keeps it; a different user or a reinstalled Windows doesn't).
+- **Migration** from the pre-Phase-3 plaintext files runs once, is recorded in a state file
+  (`storage-state.json` on the PC, `migration_state` on the phone) with the SHA-256 of the exact
+  source, verifies the protected copy by decrypting it back before using it, and resumes or fails
+  closed deterministically after a crash (details in `ProtectedStorage.cs` / `TrustedPcStore.kt`).
+  The plaintext originals (`trusted-devices.json`, `server-cert.pfx`, the phone's `trusted_pc`
+  preferences) are **kept but never used again**; deleting them requires the owner's approval.
+- **No plaintext fallback:** a protected record that can't be opened is never answered from the
+  plaintext original, which is stale after migration.
+- **Temporary files:** writes commit by an atomic rename; an uncommitted temporary file was never
+  reported as saved. The PC removes its own stale ones (encrypted or secret-free); plaintext ones
+  left by older versions are kept and reported (they may contain secrets).
 
 ---
 

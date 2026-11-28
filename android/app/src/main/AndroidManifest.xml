@@ -1,7 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Only used by QrScanActivity, while it is open, to scan the PC's pairing QR code. Requested
+         at runtime when the user taps "Scan pairing QR code". -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+    <!-- Pulled in by androidx.media3 via CameraX's camera-video (a camera-view dependency). This
+         app never records or streams video and doesn't need it, so it is not requested. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
 
     <!-- Android 11+ hides other installed apps from us by default, so without this the app name and
          launcher icon lookups fail for every non-system app (the bubble would show the raw package
@@ -16,6 +26,8 @@
 
     <application
         android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="Notification Bridge"
         android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
 
@@ -27,6 +39,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".QrScanActivity"
+            android:exported="false" />
 
         <service
             android:name=".NotificationBridgeListenerService"

@@ -14,4 +14,9 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- Pairing QR code rendering (MIT). PngByteQRCode needs no System.Drawing. -->
+    <PackageReference Include="QRCoder" Version="1.8.1" />
+  </ItemGroup>
+
 </Project>

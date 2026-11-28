@@ -15,31 +15,58 @@ public class ReceiverResilienceTests : IDisposable
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
 
     private readonly int _port;
+    private readonly TempDirectory _tempDir = new();
+    private readonly X509Certificate2 _certificate;
     private readonly LocalWebSocketReceiver _receiver;
     private readonly List<bool> _connectionEvents = new();
 
     public ReceiverResilienceTests()
     {
-        _port = GetFreePort();
+        // xUnit does not call Dispose if the constructor throws, so clean up here on failure.
+        try
+        {
+            _port = GetFreePort();
+            _certificate = CreateTemporaryKeyCertificate();
 
+            _receiver = new LocalWebSocketReceiver(
+                _port,
+                _certificate,
+                new PairingSession(),
+                new TrustedDeviceStore(_tempDir.File("trusted-devices.json"), NotificationBridge.Windows.Security.UnprotectedForTesting.Instance));
+            _receiver.ClientConnectionChanged += connected =>
+            {
+                lock (_connectionEvents) _connectionEvents.Add(connected);
+            };
+            _receiver.Start();
+        }
+        catch
+        {
+            _receiver?.Stop();
+            _certificate?.Dispose();
+            _tempDir.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        _receiver.Stop();
+        _certificate.Dispose();
+        _tempDir.Dispose();
+    }
+
+    // Windows' TLS server (SChannel) rejects a private key that lives only in memory: both
+    // EphemeralKeySet and a certificate used straight from CreateSelfSigned fail the handshake. So the
+    // PFX is imported with default flags: Windows holds the key in a temporary key-store entry that is
+    // deleted when the certificate is disposed (Dispose below). Unlike the app's PersistKeySet, nothing
+    // is left behind in the user's key store after the test.
+    private static X509Certificate2 CreateTemporaryKeyCertificate()
+    {
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest("CN=test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        var pfx = cert.Export(X509ContentType.Pfx);
-
-        _receiver = new LocalWebSocketReceiver(
-            _port,
-            X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.PersistKeySet),
-            new PairingSession(),
-            new TrustedDeviceStore());
-        _receiver.ClientConnectionChanged += connected =>
-        {
-            lock (_connectionEvents) _connectionEvents.Add(connected);
-        };
-        _receiver.Start();
+        return X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.DefaultKeySet);
     }
-
-    public void Dispose() => _receiver.Stop();
 
     [Fact]
     public async Task OversizedMessageBeforeAuthentication_IsRejectedAndConnectionClosed()

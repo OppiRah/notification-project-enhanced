@@ -9,7 +9,7 @@ public class ProtocolDecoderTests
 {
     private static string ValidNotificationJson(string overridesJson = "") => $$"""
     {
-      "protocolVersion": 1,
+      "protocolVersion": 2,
       "messageType": "NOTIFICATION",
       "messageId": "test-message-1",
       "timestamp": "2026-09-23T10:00:00Z",
@@ -44,7 +44,7 @@ public class ProtocolDecoderTests
     {
         var json = """
         {
-          "protocolVersion": 1,
+          "protocolVersion": 2,
           "messageType": "NOTIFICATION_REMOVED",
           "messageId": "test-message-1",
           "timestamp": "2026-09-23T10:00:00Z",
@@ -65,7 +65,7 @@ public class ProtocolDecoderTests
     {
         var json = """
         {
-          "protocolVersion": 1,
+          "protocolVersion": 2,
           "messageType": "NOTIFICATION_REMOVED",
           "messageId": "test-message-1",
           "timestamp": "2026-09-23T10:00:00Z",
@@ -79,98 +79,97 @@ public class ProtocolDecoderTests
         Assert.Contains(result.Errors, e => e.Contains("notificationId"));
     }
 
+    private static string B64(int length, byte fill = 7) => Convert.ToBase64String(Enumerable.Repeat(fill, length).ToArray());
+
+    private static string Envelope(string messageType, string payloadJson, int version = 2) => $$"""
+    {
+      "protocolVersion": {{version}},
+      "messageType": "{{messageType}}",
+      "messageId": "test-message-1",
+      "timestamp": "2026-09-23T10:00:00Z",
+      "payload": {{payloadJson}}
+    }
+    """;
+
     [Fact]
     public void PairRequest_DecodesSuccessfully()
     {
-        var json = """
-        {
-          "protocolVersion": 1,
-          "messageType": "PAIR_REQUEST",
-          "messageId": "test-message-1",
-          "timestamp": "2026-09-23T10:00:00Z",
-          "payload": {
-            "deviceId": "device-1",
-            "deviceName": "My Phone",
-            "proof": "c29tZS1wcm9vZg=="
-          }
-        }
-        """;
+        var json = Envelope("PAIR_REQUEST",
+            $$"""{ "sessionId": "{{B64(16)}}", "deviceId": "device-1", "deviceName": "My Phone", "proof": "{{B64(32)}}" }""");
 
         var result = ProtocolDecoder.Decode(json);
 
         Assert.Equal(DecodeStatus.Ok, result.Status);
         Assert.Equal("device-1", result.Message!.PairRequest!.DeviceId);
         Assert.Equal("My Phone", result.Message.PairRequest.DeviceName);
+        Assert.Equal(16, result.Message.PairRequest.SessionId.Length);
+        Assert.Equal(32, result.Message.PairRequest.Proof.Length);
+    }
+
+    [Theory]
+    [InlineData("""{ "deviceId": "d", "proof": "AAAA" }""", "sessionId")]
+    [InlineData("""{ "sessionId": "AAAAAAAAAAAAAAAAAAAAAA==", "deviceId": "d" }""", "proof")]
+    [InlineData("""{ "sessionId": "AAAA", "deviceId": "d", "proof": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }""", "sessionId")]
+    [InlineData("""{ "sessionId": "AAAAAAAAAAAAAAAAAAAAAA==", "deviceId": "", "proof": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }""", "deviceId")]
+    [InlineData("""{ "sessionId": "AAAAAAAAAAAAAAAAAAAAAA==", "deviceId": "d", "proof": "not base64!" }""", "proof")]
+    public void PairRequest_WithMissingOrWrongSizedFields_IsRejected(string payload, string field)
+    {
+        var result = ProtocolDecoder.Decode(Envelope("PAIR_REQUEST", payload));
+
+        Assert.Equal(DecodeStatus.ValidationFailed, result.Status);
+        Assert.Contains(result.Errors, e => e.Contains(field));
     }
 
     [Fact]
-    public void PairRequest_MissingProof_IsRejected()
+    public void PairConfirm_DecodesSuccessfully()
     {
-        var json = """
-        {
-          "protocolVersion": 1,
-          "messageType": "PAIR_REQUEST",
-          "messageId": "test-message-1",
-          "timestamp": "2026-09-23T10:00:00Z",
-          "payload": {
-            "deviceId": "device-1"
-          }
-        }
-        """;
+        var json = Envelope("PAIR_CONFIRM", $$"""{ "sessionId": "{{B64(16)}}", "deviceId": "device-1", "proof": "{{B64(32)}}" }""");
 
         var result = ProtocolDecoder.Decode(json);
 
-        Assert.Equal(DecodeStatus.ValidationFailed, result.Status);
-        Assert.Contains(result.Errors, e => e.Contains("proof"));
+        Assert.Equal(DecodeStatus.Ok, result.Status);
+        Assert.Equal("device-1", result.Message!.PairConfirm!.DeviceId);
     }
 
     [Fact]
     public void Authenticate_DecodesSuccessfully()
     {
-        var json = """
-        {
-          "protocolVersion": 1,
-          "messageType": "AUTHENTICATE",
-          "messageId": "test-message-1",
-          "timestamp": "2026-09-23T10:00:00Z",
-          "payload": {
-            "deviceId": "device-1",
-            "nonce": "nonce-1",
-            "timestamp": "2026-09-23T10:00:00Z",
-            "proof": "c29tZS1wcm9vZg=="
-          }
-        }
-        """;
+        var json = Envelope("AUTHENTICATE", $$"""{ "deviceId": "device-1", "clientNonce": "{{B64(32)}}", "proof": "{{B64(32)}}" }""");
 
         var result = ProtocolDecoder.Decode(json);
 
         Assert.Equal(DecodeStatus.Ok, result.Status);
         Assert.Equal("device-1", result.Message!.Authenticate!.DeviceId);
-        Assert.Equal("nonce-1", result.Message.Authenticate.Nonce);
+        Assert.Equal(32, result.Message.Authenticate.ClientNonce.Length);
     }
 
     [Fact]
-    public void Authenticate_InvalidTimestamp_IsRejected()
+    public void Authenticate_WithAShortClientNonce_IsRejected()
     {
-        var json = """
-        {
-          "protocolVersion": 1,
-          "messageType": "AUTHENTICATE",
-          "messageId": "test-message-1",
-          "timestamp": "2026-09-23T10:00:00Z",
-          "payload": {
-            "deviceId": "device-1",
-            "nonce": "nonce-1",
-            "timestamp": "not-a-timestamp",
-            "proof": "c29tZS1wcm9vZg=="
-          }
-        }
-        """;
+        var json = Envelope("AUTHENTICATE", $$"""{ "deviceId": "device-1", "clientNonce": "{{B64(8)}}", "proof": "{{B64(32)}}" }""");
 
         var result = ProtocolDecoder.Decode(json);
 
         Assert.Equal(DecodeStatus.ValidationFailed, result.Status);
-        Assert.Contains(result.Errors, e => e.Contains("timestamp"));
+        Assert.Contains(result.Errors, e => e.Contains("clientNonce"));
+    }
+
+    // The v1 AUTHENTICATE shape (nonce/timestamp) no longer decodes, even with a v2 envelope.
+    [Fact]
+    public void V1StyleAuthenticatePayload_IsRejected()
+    {
+        var json = Envelope("AUTHENTICATE", """{ "deviceId": "device-1", "nonce": "n", "timestamp": "2026-09-23T10:00:00Z", "proof": "AAAA" }""");
+
+        Assert.Equal(DecodeStatus.ValidationFailed, ProtocolDecoder.Decode(json).Status);
+    }
+
+    [Fact]
+    public void Unpair_DecodesSuccessfully()
+    {
+        var result = ProtocolDecoder.Decode(Envelope("UNPAIR", """{ "deviceId": "device-1" }"""));
+
+        Assert.Equal(DecodeStatus.Ok, result.Status);
+        Assert.Equal("device-1", result.Message!.Unpair!.DeviceId);
     }
 
     [Fact]
@@ -185,41 +184,23 @@ public class ProtocolDecoderTests
     [Fact]
     public void UnknownMessageType_IsRejected()
     {
-        var json = """
-        {
-          "protocolVersion": 1,
-          "messageType": "NOT_A_REAL_TYPE",
-          "messageId": "test-message-1",
-          "timestamp": "2026-09-23T10:00:00Z",
-          "payload": {}
-        }
-        """;
-
-        var result = ProtocolDecoder.Decode(json);
+        var result = ProtocolDecoder.Decode(Envelope("NOT_A_REAL_TYPE", "{}"));
 
         Assert.Equal(DecodeStatus.ValidationFailed, result.Status);
         Assert.Contains(result.Errors, e => e.Contains("Unknown messageType"));
     }
 
-    [Fact]
-    public void UnsupportedProtocolVersion_IsRejected()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void OtherProtocolVersions_AreReportedAsUnsupported(int version)
     {
-        var json = """
-        {
-          "protocolVersion": 2,
-          "messageType": "HEARTBEAT",
-          "messageId": "test-message-1",
-          "timestamp": "2026-09-23T10:00:00Z",
-          "payload": {}
-        }
-        """;
+        var result = ProtocolDecoder.Decode(Envelope("AUTHENTICATE", "{}", version));
 
-        var result = ProtocolDecoder.Decode(json);
-
-        Assert.Equal(DecodeStatus.ValidationFailed, result.Status);
-        Assert.Contains(result.Errors, e => e.Contains("Unsupported protocolVersion"));
+        Assert.Equal(DecodeStatus.UnsupportedVersion, result.Status);
+        Assert.Equal(version, result.ProtocolVersion);
+        Assert.Null(result.Message);
     }
-
     [Fact]
     public void MissingRequiredField_IsRejected()
     {
@@ -244,7 +225,7 @@ public class ProtocolDecoderTests
         var oversizedTitle = new string('a', ProtocolLimits.TitleMax + 1);
         var json = $$"""
         {
-          "protocolVersion": 1,
+          "protocolVersion": 2,
           "messageType": "NOTIFICATION",
           "messageId": "test-message-1",
           "timestamp": "2026-09-23T10:00:00Z",
@@ -367,7 +348,7 @@ public class ProtocolDecoderTests
     {
         var json = """
         {
-          "protocolVersion": 1,
+          "protocolVersion": 2,
           "messageType": "HEARTBEAT",
           "messageId": "test-message-1",
           "timestamp": "not-a-timestamp",
@@ -386,7 +367,7 @@ public class ProtocolDecoderTests
     {
         var json = """
         {
-          "protocolVersion": 1,
+          "protocolVersion": 2,
           "messageType": "NOTIFICATION",
           "messageId": "",
           "payload": {

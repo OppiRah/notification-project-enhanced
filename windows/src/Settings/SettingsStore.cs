@@ -7,19 +7,21 @@ namespace NotificationBridge.Windows.Settings;
 // notification content.
 public static class SettingsStore
 {
-    private static readonly string SettingsPath = Path.Combine(
+    public static readonly string DefaultSettingsPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "NotificationBridge",
         "settings.json");
 
-    public static AppSettings Load()
+    public static AppSettings Load() => Load(DefaultSettingsPath);
+
+    public static AppSettings Load(string settingsPath)
     {
-        if (!File.Exists(SettingsPath))
+        if (!File.Exists(settingsPath))
             return new AppSettings();
 
         try
         {
-            var json = File.ReadAllText(SettingsPath);
+            var json = File.ReadAllText(settingsPath);
             return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
         }
         catch (Exception)
@@ -28,10 +30,12 @@ public static class SettingsStore
         }
     }
 
-    public static void Save(AppSettings settings)
+    public static void Save(AppSettings settings) => Save(settings, DefaultSettingsPath);
+
+    public static void Save(AppSettings settings, string settingsPath)
     {
-        var dir = Path.GetDirectoryName(SettingsPath)!;
+        var dir = Path.GetDirectoryName(settingsPath)!;
         Directory.CreateDirectory(dir);
-        File.WriteAllText(SettingsPath, JsonSerializer.Serialize(settings));
+        File.WriteAllText(settingsPath, JsonSerializer.Serialize(settings));
     }
 }

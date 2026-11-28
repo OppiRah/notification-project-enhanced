@@ -1,14 +1,21 @@
 using System.Buffers.Binary;
 using System.Text.Json;
 using NotificationBridge.Windows.Domain;
+using NotificationBridge.Windows.Security;
 
 namespace NotificationBridge.Windows.Protocol;
 
-public enum DecodeStatus { Ok, MalformedJson, ValidationFailed }
+// UnsupportedVersion: a well-formed envelope from another protocol version (e.g. a phone still on
+// protocol v1); DecodeResult.ProtocolVersion says which, so the receiver can tell it to re-pair.
+public enum DecodeStatus { Ok, MalformedJson, ValidationFailed, UnsupportedVersion }
 
-public sealed record PairRequestPayload(string DeviceId, string? DeviceName, string Proof);
+public sealed record PairRequestPayload(byte[] SessionId, string DeviceId, string? DeviceName, byte[] Proof);
 
-public sealed record AuthenticatePayload(string DeviceId, string Nonce, string Timestamp, string Proof);
+public sealed record PairConfirmPayload(byte[] SessionId, string DeviceId, byte[] Proof);
+
+public sealed record AuthenticatePayload(string DeviceId, byte[] ClientNonce, byte[] Proof);
+
+public sealed record UnpairPayload(string DeviceId);
 
 public sealed record DecodedMessage(
     int ProtocolVersion,
@@ -18,12 +25,14 @@ public sealed record DecodedMessage(
     NotificationPayload? Notification,
     string? RemovedNotificationId,
     PairRequestPayload? PairRequest,
-    AuthenticatePayload? Authenticate
+    AuthenticatePayload? Authenticate,
+    PairConfirmPayload? PairConfirm = null,
+    UnpairPayload? Unpair = null
 );
 
-public sealed record DecodeResult(DecodeStatus Status, DecodedMessage? Message, IReadOnlyList<string> Errors)
+public sealed record DecodeResult(DecodeStatus Status, DecodedMessage? Message, IReadOnlyList<string> Errors, int? ProtocolVersion = null)
 {
-    public static DecodeResult Ok(DecodedMessage message) => new(DecodeStatus.Ok, message, Array.Empty<string>());
+    public static DecodeResult Ok(DecodedMessage message) => new(DecodeStatus.Ok, message, Array.Empty<string>(), message.ProtocolVersion);
     public static DecodeResult Fail(DecodeStatus status, params string[] errors) => new(status, null, errors);
 }
 
@@ -36,14 +45,20 @@ public static class ProtocolLimits
     public const int ExpandedLineMax = 4096;
     public const int IconBase64Max = 64 * 1024;
     public const int IconMaxDimension = 256;
+    public const int DeviceIdMax = 128;
+    public const int DeviceNameMax = 128;
 }
 
 public static class ProtocolDecoder
 {
+    public const int SupportedProtocolVersion = 2;
+
     private static readonly HashSet<string> KnownMessageTypes = new(StringComparer.Ordinal)
     {
-        "HELLO", "PAIR_REQUEST", "PAIR_RESPONSE", "AUTHENTICATE", "AUTH_RESULT",
-        "HEARTBEAT", "NOTIFICATION", "NOTIFICATION_REMOVED", "ACK", "ERROR"
+        "AUTH_CHALLENGE", "AUTHENTICATE", "AUTH_RESULT",
+        "PAIR_REQUEST", "PAIR_RESPONSE", "PAIR_CONFIRM", "PAIR_COMPLETE",
+        "UNPAIR", "UNPAIR_RESULT",
+        "NOTIFICATION", "NOTIFICATION_REMOVED",
     };
 
     public static DecodeResult Decode(string rawJson)
@@ -61,14 +76,17 @@ public static class ProtocolDecoder
         using (doc)
         {
             var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return DecodeResult.Fail(DecodeStatus.ValidationFailed, "Message is not a JSON object");
+
             var errors = new List<string>();
 
-            var protocolVersion = 0;
             if (!root.TryGetProperty("protocolVersion", out var versionEl) ||
-                versionEl.ValueKind != JsonValueKind.Number || !versionEl.TryGetInt32(out protocolVersion))
-                errors.Add("Missing or invalid protocolVersion");
-            else if (protocolVersion != 1)
-                errors.Add($"Unsupported protocolVersion: {protocolVersion}");
+                versionEl.ValueKind != JsonValueKind.Number || !versionEl.TryGetInt32(out var protocolVersion))
+                return DecodeResult.Fail(DecodeStatus.ValidationFailed, "Missing or invalid protocolVersion");
+            if (protocolVersion != SupportedProtocolVersion)
+                return new DecodeResult(DecodeStatus.UnsupportedVersion, null,
+                    [$"Unsupported protocolVersion: {protocolVersion}"], protocolVersion);
 
             var messageType = GetString(root, "messageType") ?? "";
             if (string.IsNullOrWhiteSpace(messageType))
@@ -91,71 +109,69 @@ public static class ProtocolDecoder
             string? removedNotificationId = null;
             PairRequestPayload? pairRequest = null;
             AuthenticatePayload? authenticate = null;
+            PairConfirmPayload? pairConfirm = null;
+            UnpairPayload? unpair = null;
 
-            if (errors.Count == 0 && messageType == "NOTIFICATION")
-            {
-                if (!root.TryGetProperty("payload", out var payloadEl) || payloadEl.ValueKind != JsonValueKind.Object)
-                {
-                    errors.Add("Missing payload for NOTIFICATION message");
-                }
-                else
-                {
-                    var (parsedPayload, payloadErrors) = DecodeNotificationPayload(payloadEl);
-                    errors.AddRange(payloadErrors);
-                    notification = parsedPayload;
-                }
-            }
-            else if (errors.Count == 0 && messageType == "NOTIFICATION_REMOVED")
-            {
-                if (!root.TryGetProperty("payload", out var payloadEl) || payloadEl.ValueKind != JsonValueKind.Object ||
-                    string.IsNullOrWhiteSpace(removedNotificationId = GetString(payloadEl, "notificationId")))
-                {
-                    errors.Add("payload.notificationId is required for NOTIFICATION_REMOVED");
-                    removedNotificationId = null;
-                }
-            }
-            else if (errors.Count == 0 && messageType == "PAIR_REQUEST")
-            {
-                if (!root.TryGetProperty("payload", out var payloadEl) || payloadEl.ValueKind != JsonValueKind.Object)
-                {
-                    errors.Add("Missing payload for PAIR_REQUEST message");
-                }
-                else
-                {
-                    var deviceId = GetString(payloadEl, "deviceId") ?? "";
-                    var proof = GetString(payloadEl, "proof") ?? "";
-                    if (string.IsNullOrWhiteSpace(deviceId))
-                        errors.Add("payload.deviceId is required for PAIR_REQUEST");
-                    if (string.IsNullOrWhiteSpace(proof))
-                        errors.Add("payload.proof is required for PAIR_REQUEST");
+            JsonElement payloadEl = default;
+            var needsPayload = messageType is "NOTIFICATION" or "NOTIFICATION_REMOVED" or "PAIR_REQUEST" or
+                "PAIR_CONFIRM" or "AUTHENTICATE" or "UNPAIR";
+            if (errors.Count == 0 && needsPayload &&
+                (!root.TryGetProperty("payload", out payloadEl) || payloadEl.ValueKind != JsonValueKind.Object))
+                errors.Add($"Missing payload for {messageType} message");
 
-                    if (errors.Count == 0)
-                        pairRequest = new PairRequestPayload(deviceId, GetString(payloadEl, "deviceName"), proof);
-                }
-            }
-            else if (errors.Count == 0 && messageType == "AUTHENTICATE")
+            if (errors.Count == 0)
             {
-                if (!root.TryGetProperty("payload", out var payloadEl) || payloadEl.ValueKind != JsonValueKind.Object)
+                switch (messageType)
                 {
-                    errors.Add("Missing payload for AUTHENTICATE message");
-                }
-                else
-                {
-                    var deviceId = GetString(payloadEl, "deviceId") ?? "";
-                    var nonce = GetString(payloadEl, "nonce") ?? "";
-                    var authTimestamp = GetString(payloadEl, "timestamp") ?? "";
-                    var proof = GetString(payloadEl, "proof") ?? "";
-                    if (string.IsNullOrWhiteSpace(deviceId))
-                        errors.Add("payload.deviceId is required for AUTHENTICATE");
-                    if (string.IsNullOrWhiteSpace(nonce))
-                        errors.Add("payload.nonce is required for AUTHENTICATE");
-                    if (string.IsNullOrWhiteSpace(authTimestamp) || !DateTimeOffset.TryParse(authTimestamp, out _))
-                        errors.Add("payload.timestamp is missing or invalid for AUTHENTICATE");
-                    if (string.IsNullOrWhiteSpace(proof))
-                        errors.Add("payload.proof is required for AUTHENTICATE");
-
-                    if (errors.Count == 0)
-                        authenticate = new AuthenticatePayload(deviceId, nonce, authTimestamp, proof);
+                    case "NOTIFICATION":
+                    {
+                        var (parsedPayload, payloadErrors) = DecodeNotificationPayload(payloadEl);
+                        errors.AddRange(payloadErrors);
+                        notification = parsedPayload;
+                        break;
+                    }
+                    case "NOTIFICATION_REMOVED":
+                        removedNotificationId = GetString(payloadEl, "notificationId");
+                        if (string.IsNullOrWhiteSpace(removedNotificationId))
+                            errors.Add("payload.notificationId is required for NOTIFICATION_REMOVED");
+                        break;
+                    case "PAIR_REQUEST":
+                    {
+                        var sessionId = GetBytes(payloadEl, "sessionId", PairingCrypto.SessionIdBytes, errors);
+                        var deviceId = GetDeviceId(payloadEl, errors);
+                        var deviceName = GetString(payloadEl, "deviceName");
+                        if (deviceName is { Length: > ProtocolLimits.DeviceNameMax })
+                            errors.Add($"payload.deviceName exceeds {ProtocolLimits.DeviceNameMax} characters");
+                        var proof = GetBytes(payloadEl, "proof", PairingCrypto.ProofBytes, errors);
+                        if (errors.Count == 0)
+                            pairRequest = new PairRequestPayload(sessionId!, deviceId!, deviceName, proof!);
+                        break;
+                    }
+                    case "PAIR_CONFIRM":
+                    {
+                        var sessionId = GetBytes(payloadEl, "sessionId", PairingCrypto.SessionIdBytes, errors);
+                        var deviceId = GetDeviceId(payloadEl, errors);
+                        var proof = GetBytes(payloadEl, "proof", PairingCrypto.ProofBytes, errors);
+                        if (errors.Count == 0)
+                            pairConfirm = new PairConfirmPayload(sessionId!, deviceId!, proof!);
+                        break;
+                    }
+                    case "AUTHENTICATE":
+                    {
+                        var deviceId = GetDeviceId(payloadEl, errors);
+                        var clientNonce = GetBytes(payloadEl, "clientNonce", PairingCrypto.NonceBytes, errors);
+                        var proof = GetBytes(payloadEl, "proof", PairingCrypto.ProofBytes, errors);
+                        if (errors.Count == 0)
+                            authenticate = new AuthenticatePayload(deviceId!, clientNonce!, proof!);
+                        break;
+                    }
+                    case "UNPAIR":
+                    {
+                        var deviceId = GetDeviceId(payloadEl, errors);
+                        if (errors.Count == 0)
+                            unpair = new UnpairPayload(deviceId!);
+                        break;
+                    }
                 }
             }
 
@@ -164,10 +180,35 @@ public static class ProtocolDecoder
 
             var message = new DecodedMessage(
                 protocolVersion, messageType, messageId, timestamp, notification, removedNotificationId,
-                pairRequest, authenticate);
+                pairRequest, authenticate, pairConfirm, unpair);
             return DecodeResult.Ok(message);
         }
     }
+
+    private static string? GetDeviceId(JsonElement payload, List<string> errors)
+    {
+        var deviceId = GetString(payload, "deviceId");
+        if (string.IsNullOrWhiteSpace(deviceId) || deviceId.Length > ProtocolLimits.DeviceIdMax)
+        {
+            errors.Add($"payload.deviceId is required (1-{ProtocolLimits.DeviceIdMax} characters)");
+            return null;
+        }
+        return deviceId;
+    }
+
+    // Binary fields travel as standard base64 and must decode to exactly `length` bytes.
+    private static byte[]? GetBytes(JsonElement payload, string property, int length, List<string> errors)
+    {
+        var text = GetString(payload, property);
+        var buffer = new byte[length + 3];
+        if (text is null || !Convert.TryFromBase64String(text, buffer, out var written) || written != length)
+        {
+            errors.Add($"payload.{property} must be {length} bytes of base64");
+            return null;
+        }
+        return buffer[..length];
+    }
+
 
     private static (NotificationPayload? Payload, List<string> Errors) DecodeNotificationPayload(JsonElement payload)
     {
