@@ -1,0 +1,1 @@
+nbpair:?v=2&n=Test%20PC&h=192.168.1.20,10.0.0.5&p=7787&fp=yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5uc&s=ZGVmZ2hpamtsbW5vcHFycw&t=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8

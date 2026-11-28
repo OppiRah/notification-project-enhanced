@@ -11,7 +11,7 @@ import java.util.UUID
 // Builds wire messages matching the envelope/payload shape defined in PROTOCOL.md.
 object ProtocolMessages {
 
-    private const val PROTOCOL_VERSION = 1
+    private const val PROTOCOL_VERSION = ProtocolV2.VERSION
 
     // Mirror the PC's ProtocolLimits (PROTOCOL.md section 6). The PC rejects a whole notification
     // that exceeds any of them, so long text is clipped here instead of being lost entirely.
@@ -44,26 +44,40 @@ object ProtocolMessages {
         return envelope("NOTIFICATION_REMOVED", payload)
     }
 
-    fun pairRequest(deviceId: String, deviceName: String, proofBase64: String): String {
+    // Protocol v2 (PROTOCOL.md section 10). Binary values are standard base64.
+    fun pairRequest(sessionId: ByteArray, deviceId: String, deviceName: String, proof: ByteArray): String {
         val payload = JSONObject().apply {
+            put("sessionId", b64(sessionId))
             put("deviceId", deviceId)
-            put("deviceName", deviceName)
-            put("proof", proofBase64)
+            put("deviceName", clip(deviceName, DEVICE_NAME_MAX))
+            put("proof", b64(proof))
         }
         return envelope("PAIR_REQUEST", payload)
     }
 
-    fun authenticate(deviceId: String, nonce: String, timestamp: String, proofBase64: String): String {
+    fun pairConfirm(sessionId: ByteArray, deviceId: String, proof: ByteArray): String {
+        val payload = JSONObject().apply {
+            put("sessionId", b64(sessionId))
+            put("deviceId", deviceId)
+            put("proof", b64(proof))
+        }
+        return envelope("PAIR_CONFIRM", payload)
+    }
+
+    fun authenticate(deviceId: String, clientNonce: ByteArray, proof: ByteArray): String {
         val payload = JSONObject().apply {
             put("deviceId", deviceId)
-            put("nonce", nonce)
-            put("timestamp", timestamp)
-            put("proof", proofBase64)
+            put("clientNonce", b64(clientNonce))
+            put("proof", b64(proof))
         }
         return envelope("AUTHENTICATE", payload)
     }
 
-    fun nowIsoTimestamp(): String = isoTimestamp(System.currentTimeMillis())
+    fun unpair(deviceId: String): String = envelope("UNPAIR", JSONObject().apply { put("deviceId", deviceId) })
+
+    private fun b64(bytes: ByteArray): String = java.util.Base64.getEncoder().encodeToString(bytes)
+
+    private const val DEVICE_NAME_MAX = 128
 
     private fun clip(text: String?, max: Int): String? =
         if (text == null || text.length <= max) text else text.take(max - 1) + "…"

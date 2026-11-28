@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 10-11 (API 29-30) Auto Backup / adb backup rules: nothing of this app is backed up.
+     The pairing credentials (encrypted records and the pre-Phase-3 plaintext original) live in
+     shared preferences; the Keystore key that decrypts them is never backed up anyway, but the
+     records are excluded too, along with every other domain, so no credential material leaves the
+     device. allowBackup="false" in the manifest disables backup as well; these rules make the intent
+     explicit for every path that honours them. -->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>

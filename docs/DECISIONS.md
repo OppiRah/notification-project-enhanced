@@ -241,6 +241,39 @@ ever matters, sending each icon once and caching it on the PC is the natural nex
 
 ---
 
+## ADR-012 — Protocol v2: QR pairing and challenge-response authentication
+
+### Decision
+
+Replace v1 pairing (6-digit code, trust-all certificate probe) and v1 authentication (timestamped
+HMAC) with protocol v2 (PROTOCOL.md section 10). The PC shows a QR code carrying its addresses, port,
+certificate SHA-256 fingerprint, a 16-byte session id and a 32-byte single-use token. The phone pins
+the fingerprint before connecting; the PC authenticates the phone by an HMAC proof of the token;
+the PC's response carries an HMAC proof of the token over the new secret; the PC activates the
+device only after the phone confirms with an HMAC under the new secret, and saves it before saying
+so. Every later connection answers a fresh PC challenge. v1 credentials are kept but rejected; the
+phone must pair again. Libraries: QRCoder 1.8.1 (MIT) on Windows; ZXing core 3.5.4 and CameraX 1.6.2
+(Apache-2.0) on Android.
+
+### Reason
+
+v1 pairing let an active network attacker impersonate the PC to the phone without knowing the code
+(the phone trusted any certificate and any `PAIR_RESPONSE`), relay the phone's proof to obtain its
+secret, or brute-force the 6-digit code offline. Delivering the fingerprint out of band (the QR code
+on the PC's own screen) removes the trust-all step entirely; a high-entropy token removes guessing;
+binding every proof to labels and the fingerprint, and the pending credential to its connection,
+removes reinterpretation and relaying. The server challenge removes the replay window and the clock
+dependency. A PAKE was rejected as heavier (no platform implementation on either side); a typed
+long code as impractical.
+
+### Consequence
+
+Pairing needs the phone's camera (permission requested only while scanning). The QR code is
+authorization material: whoever sees it in time can pair (SECURITY.md). Phones paired with v1 must
+pair again; their old PC entries stay listed, marked "old pairing", until unpaired.
+
+---
+
 ## Network path findings (Phase 5 real-device testing)
 
 Status legend: **Confirmed** (directly tested), **Likely** (strong evidence, not exhaustively

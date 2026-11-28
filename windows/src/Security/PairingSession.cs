@@ -1,92 +1,104 @@
 using System.Security.Cryptography;
-using System.Text;
 
 namespace NotificationBridge.Windows.Security;
 
-// Manages the short-lived pairing window: a fresh 6-digit code the user reads off the PC and
-// types into the phone. VerifyProof binds the phone's response to the exact TLS certificate it
-// negotiated with (HMAC-SHA256(code, certFingerprint)), which is what defeats a simple
-// man-in-the-middle -- an attacker presenting a different certificate would produce a fingerprint
-// the phone can't forge a matching proof for without knowing the code. Per ADR-009.
-//
-// A 6-digit code is only 1,000,000 possibilities, so the window is also protected against guessing:
-// the code is single-use (a successful pairing consumes it) and is discarded after
-// MaxFailedAttempts wrong proofs, after which the user must start a new pairing.
+// What the PC shows in its QR code for one pairing attempt. The token is authorization material:
+// anyone who obtains the QR code while it is valid can attempt to pair.
+public sealed record PairingTicket(byte[] SessionId, byte[] Token, DateTimeOffset ExpiresAt);
+
+public enum PairingVerdict { Accepted, NoActiveSession, Expired, WrongSession, InvalidProof, LockedOut }
+
+// Protocol v2 pairing window (ADR-012): a fresh 16-byte session id and 32-byte single-use token,
+// valid for 2 minutes, carried to the phone by QR code. Only one session exists at a time: Start()
+// replaces any previous one. The session is consumed only by a proof that verifies; after
+// MaxFailedAttempts failures (wrong session id or wrong proof) it is discarded.
 public sealed class PairingSession
 {
-    private static readonly TimeSpan PairingWindow = TimeSpan.FromMinutes(2);
-    private const int MaxFailedAttempts = 5;
+    public static readonly TimeSpan PairingWindow = TimeSpan.FromMinutes(2);
+    public const int MaxFailedAttempts = 5;
 
-    // VerifyProof runs on network threads while Start/Stop/IsActive are called from the UI thread.
+    // Verify runs on network threads while Start/Stop/IsActive are called from the UI thread.
     private readonly object _lock = new();
-    private string? _code;
-    private DateTimeOffset _expiresAt;
+    private readonly TimeProvider _time;
+    private PairingTicket? _ticket;
     private int _failedAttempts;
+
+    public PairingSession() : this(TimeProvider.System)
+    {
+    }
+
+    // Lets tests control the clock so window expiry can be checked deterministically.
+    public PairingSession(TimeProvider time)
+    {
+        _time = time;
+    }
 
     public bool IsActive
     {
         get { lock (_lock) return IsActiveLocked(); }
     }
 
-    public string? CurrentCode
+    public DateTimeOffset? ExpiresAt
     {
-        get { lock (_lock) return IsActiveLocked() ? _code : null; }
+        get { lock (_lock) return _ticket?.ExpiresAt; }
     }
 
-    public DateTimeOffset ExpiresAt
-    {
-        get { lock (_lock) return _expiresAt; }
-    }
-
-    public string Start()
+    public PairingTicket Start()
     {
         lock (_lock)
         {
-            _code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
-            _expiresAt = DateTimeOffset.UtcNow.Add(PairingWindow);
+            _ticket = new PairingTicket(
+                RandomNumberGenerator.GetBytes(PairingCrypto.SessionIdBytes),
+                RandomNumberGenerator.GetBytes(PairingCrypto.TokenBytes),
+                _time.GetUtcNow().Add(PairingWindow));
             _failedAttempts = 0;
-            return _code;
+            return Copy(_ticket);
         }
     }
 
     public void Stop()
     {
-        lock (_lock) _code = null;
+        lock (_lock) _ticket = null;
     }
 
-    public bool VerifyProof(string certFingerprint, string proofBase64)
+    // Checks a PAIR_REQUEST. On Accepted the session is consumed (single use) and the token is
+    // returned so the caller can prove its response; on any other verdict token is null.
+    public PairingVerdict Verify(byte[] sessionId, string deviceId, byte[] proof, byte[] fingerprint, out byte[]? token)
     {
+        token = null;
         lock (_lock)
         {
-            if (!IsActiveLocked())
-                return false;
-
-            byte[] proof;
-            try
+            if (_ticket is null)
+                return PairingVerdict.NoActiveSession;
+            if (_time.GetUtcNow() >= _ticket.ExpiresAt)
             {
-                proof = Convert.FromBase64String(proofBase64);
-            }
-            catch (FormatException)
-            {
-                return CountFailure();
+                _ticket = null;
+                return PairingVerdict.Expired;
             }
 
-            var expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(_code!), Encoding.UTF8.GetBytes(certFingerprint));
-            if (!CryptographicOperations.FixedTimeEquals(expected, proof))
-                return CountFailure();
+            if (!PairingCrypto.ProofMatches(_ticket.SessionId, sessionId))
+                return CountFailure(PairingVerdict.WrongSession);
 
-            _code = null;
-            return true;
+            var expected = PairingCrypto.PairRequestProof(_ticket.Token, _ticket.SessionId, deviceId, fingerprint);
+            if (!PairingCrypto.ProofMatches(expected, proof))
+                return CountFailure(PairingVerdict.InvalidProof);
+
+            token = (byte[])_ticket.Token.Clone();
+            _ticket = null;
+            return PairingVerdict.Accepted;
         }
     }
 
-    private bool IsActiveLocked() => _code is not null && DateTimeOffset.UtcNow < _expiresAt;
+    private bool IsActiveLocked() => _ticket is not null && _time.GetUtcNow() < _ticket.ExpiresAt;
 
-    // Always returns false so callers can `return CountFailure();`.
-    private bool CountFailure()
+    private PairingVerdict CountFailure(PairingVerdict verdict)
     {
-        if (++_failedAttempts >= MaxFailedAttempts)
-            _code = null;
-        return false;
+        if (++_failedAttempts < MaxFailedAttempts)
+            return verdict;
+        _ticket = null;
+        return PairingVerdict.LockedOut;
     }
+
+    private static PairingTicket Copy(PairingTicket t) =>
+        new((byte[])t.SessionId.Clone(), (byte[])t.Token.Clone(), t.ExpiresAt);
 }
